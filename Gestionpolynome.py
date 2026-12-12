@@ -1,441 +1,149 @@
-import tkinter as tk
-import customtkinter as ctk
-import sympy as sp
+from __future__ import annotations
+
+import re
+
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from datetime import datetime
+import plotly.graph_objects as go
+import plotly.io as pio
+import sympy as sp
+from flask import Flask, render_template_string, request
 
-# Configuration du style graphique de CustomTkinter
-ctk.set_appearance_mode("white")
-ctk.set_default_color_theme("blue")
+app = Flask(__name__)
+X = sp.Symbol("x")
+SAFE_POLYNOMIAL = re.compile(r"^[0-9xX+\-*/().^\s]+$")
+
+PAGE = r"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gestionnaire de polynômes</title>
+<style>
+:root{color-scheme:dark;--bg:#101419;--panel:#1a222b;--muted:#9eacba;--blue:#3498db;--orange:#e67e22;--green:#2ecc71}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f4f7fa;font:16px system-ui,Segoe UI,sans-serif}
+main{max-width:1200px;margin:28px auto;padding:0 18px}.heading{margin-bottom:20px}.heading p,.hint{color:var(--muted)}
+h1{margin:0 0 6px;font-size:clamp(1.6rem,4vw,2.3rem)}h2{font-size:1.1rem;margin:0 0 14px}
+.grid{display:grid;grid-template-columns:minmax(280px,390px) minmax(0,1fr);gap:18px}.panel{background:var(--panel);border:1px solid #2a3540;border-radius:12px;padding:18px;margin-bottom:18px}
+label{display:block;font-size:.9rem;color:#cfdae4;margin:10px 0 5px}input,select{width:100%;padding:10px 11px;border:1px solid #42505e;border-radius:7px;background:#111820;color:white;font:inherit}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}button{border:0;border-radius:7px;background:var(--blue);color:white;padding:10px 13px;font-weight:650;font-size:.9rem;cursor:pointer}button:hover{filter:brightness(1.12)}button.secondary{background:#465462}button.green{background:#189b69}button.purple{background:#8652a5}
+.polys{display:grid;grid-template-columns:1fr 1fr;gap:10px}.poly{padding:14px;border-radius:9px;background:#111820;overflow-wrap:anywhere}.poly b{display:block;margin-bottom:6px}.p{color:var(--blue)}.q{color:var(--orange)}.result{white-space:pre-wrap;line-height:1.55;color:#e7edf2}.notice{background:#482b1d;color:#ffd5b8;padding:12px;border-radius:8px;margin-bottom:16px}.chart{min-height:350px}.hint{font-size:.85rem}
+@media(max-width:820px){.grid{grid-template-columns:1fr}.chart{min-height:300px}}
+</style></head><body><main>
+<header class="heading"><h1>Gestionnaire de polynômes</h1><p>Construis P(x) et Q(x), effectue les opérations et visualise leurs courbes.</p></header>
+{% if error %}<div class="notice">{{ error }}</div>{% endif %}
+<div class="grid"><section>
+<form method="post" class="panel"><h2>Polynômes</h2>
+<label for="p">P(x)</label><input id="p" name="p" value="{{ p }}" placeholder="x**3 - 5*x + 2" required>
+<label for="q">Q(x)</label><input id="q" name="q" value="{{ q }}" placeholder="2*x + 1" required>
+<p class="hint">Utilise x, les nombres, +, -, *, /, les parenthèses et ** pour les puissances (ex. x**3 - 5*x + 2).</p>
+<h2 style="margin-top:20px">Ajouter un monôme</h2><div class="two"><div><label for="target">Modifier</label><select id="target" name="target"><option value="p">P(x)</option><option value="q">Q(x)</option></select></div><div><label for="coeff">Coefficient</label><input id="coeff" name="coeff" value="2"></div></div>
+<label for="degree">Degré</label><input id="degree" name="degree" type="number" min="0" max="30" value="1">
+<div class="buttons"><button class="green" name="action" value="add">Ajouter le monôme</button></div>
+<h2 style="margin-top:22px">Opérations</h2><div class="buttons">
+<button name="action" value="sum">P + Q</button><button name="action" value="sub">P − Q</button><button name="action" value="mul">P × Q</button><button name="action" value="div">Division euclidienne</button>
+</div>
+<div class="two" style="margin-top:15px"><div><label for="point">Évaluer en x =</label><input id="point" name="point" value="2"></div><div><label for="a">Borne a</label><input id="a" name="a" value="-2"></div></div>
+<label for="b">Borne b</label><input id="b" name="b" value="2">
+<div class="buttons"><button class="purple" name="action" value="integral_p">Intégrale de P</button><button class="purple" name="action" value="integral_q">Intégrale de Q</button><button name="action" value="evaluate">Évaluer P et Q</button><button class="secondary" name="action" value="analyse">Analyser P</button></div>
+</form></section><section>
+<div class="panel"><h2>Polynômes actuels</h2><div class="polys"><div class="poly"><b class="p">P(x)</b>{{ p_display }}</div><div class="poly"><b class="q">Q(x)</b>{{ q_display }}</div></div></div>
+{% if result %}<div class="panel"><h2>Résultat</h2><div class="result">{{ result }}</div></div>{% endif %}
+<div class="panel"><h2>Graphique</h2><div class="chart">{{ chart|safe }}</div></div>
+</section></div></main></body></html>"""
 
 
-class PolynomialStudioPremium(ctk.CTk):
-    def __init__(self):
-        super().__init__()
+def parse_polynomial(value: str) -> sp.Expr:
+    value = value.strip().replace("^", "**")
+    if not value or not SAFE_POLYNOMIAL.fullmatch(value):
+        raise ValueError("Formule invalide. Utilise uniquement x, des nombres et les opérateurs autorisés.")
+    expr = sp.sympify(value, locals={"x": X})
+    if expr.free_symbols - {X}:
+        raise ValueError("La seule variable autorisée est x.")
+    if not sp.Poly(expr, X).is_univariate:
+        raise ValueError("Saisis un polynôme en x.")
+    return sp.expand(expr)
 
-        self.title("Tp du groupe 31")
-        self.geometry("1350x900")  # Correction de la syntaxe de la géométrie (x au lieu de ()
 
-        # Variables de calcul (SymPy)
-        self.x = sp.Symbol('x')
-        self.current_result = None
+def make_chart(p: sp.Expr, q: sp.Expr) -> str:
+    xs = np.linspace(-5, 5, 401)
+    fig = go.Figure()
+    for expr, label, color in ((p, "P(x)", "#3498db"), (q, "Q(x)", "#e67e22")):
+        fn = sp.lambdify(X, expr, modules="numpy")
+        ys = np.asarray(fn(xs))
+        if ys.ndim == 0:
+            ys = np.full_like(xs, ys.item(), dtype=float)
+        ys = np.asarray(ys, dtype=float)
+        ys[~np.isfinite(ys)] = np.nan
+        ys[np.abs(ys) > 1e6] = np.nan
+        fig.add_trace(go.Scatter(x=xs, y=ys, name=label, mode="lines", line={"color": color, "width": 3}))
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#1a222b", plot_bgcolor="#111820", margin={"l": 45, "r": 15, "t": 10, "b": 40}, legend={"orientation": "h"}, xaxis_title="x", yaxis_title="y", height=390)
+    fig.update_xaxes(zeroline=True, zerolinecolor="#687582", gridcolor="#29333d")
+    fig.update_yaxes(zeroline=True, zerolinecolor="#687582", gridcolor="#29333d")
+    return pio.to_html(fig, full_html=False, include_plotlyjs="cdn", config={"responsive": True})
 
-        # Représentation des polynômes P et Q stockés sous forme de chaînes de caractères
-        self.poly_p_str = "0"
-        self.poly_q_str = "0"
 
-        # Configuration de la grille principale (Layout)
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-
-        self.create_sidebar()
-        self.create_main_view()
-
-    def create_sidebar(self):
-        # --- PANNEAU GAUCHE (CONTRÔLES & OPTIONS) ---
-        self.sidebar = ctk.CTkScrollableFrame(self, width=420, corner_radius=0)
-        self.sidebar.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
-
-        ctk.CTkLabel(
-            self.sidebar, 
-            text="GESTIONNAIRE DE POLYNÔMES & OPERATIONS", 
-            font=("Segoe UI", 16, "bold"), 
-            text_color="#3498db"
-        ).pack(pady=15)
-
-        # ==========================================
-        # 2. ZONE DE SAISIE ET CONSTRUCTION
-        # ==========================================
-        box_input = ctk.CTkFrame(self.sidebar)
-        box_input.pack(fill="x", padx=10, pady=5)
-        
-        ctk.CTkLabel(box_input, text="SAISIE ET CONSTRUCTION", font=("Segoe UI", 12, "bold")).pack(pady=5)
-
-        # Radio boutons pour choisir la cible (P ou Q)
-        self.poly_choice = tk.StringVar(value="P")
-        radio_frame = ctk.CTkFrame(box_input, fg_color="transparent")
-        radio_frame.pack(pady=5)
-        
-        r_p = ctk.CTkRadioButton(radio_frame, text="Modifier P(x)", variable=self.poly_choice, value="P", text_color="#3498db")
-        r_q = ctk.CTkRadioButton(radio_frame, text="Modifier Q(x)", variable=self.poly_choice, value="Q", text_color="#e67e22")
-        r_p.grid(row=0, column=0, padx=15)
-        r_q.grid(row=0, column=1, padx=15)
-
-        # Grille pour Coeff et Degré
-        entry_grid = ctk.CTkFrame(box_input, fg_color="transparent")
-        entry_grid.pack(pady=5, padx=10)
-
-        ctk.CTkLabel(entry_grid, text="Coeff :").grid(row=0, column=0, padx=5)
-        self.coeff_entry = ctk.CTkEntry(entry_grid, width=70, justify="center")
-        self.coeff_entry.grid(row=0, column=1, padx=5)
-        self.coeff_entry.insert(0, "2")
-
-        ctk.CTkLabel(entry_grid, text="Degré :").grid(row=0, column=2, padx=5)
-        self.deg_entry = ctk.CTkEntry(entry_grid, width=70, justify="center")
-        self.deg_entry.grid(row=0, column=3, padx=5)
-        self.deg_entry.insert(0, "1")
-
-        # Bouton Ajouter le monôme
-        btn_add_monome = ctk.CTkButton(
-            box_input, text="Ajouter le monôme", fg_color="#2ecc71", hover_color="#27ae60",
-            font=("Segoe UI", 12, "bold"), command=self.ajouter_monome
-        )
-        btn_add_monome.pack(pady=10, padx=20, fill="x")
-
-        # Remplacement direct complet
-        ctk.CTkLabel(box_input, text="Ou édition directe de la formule :", font=("Segoe UI", 11, "italic")).pack(pady=(5, 0))
-        self.direct_entry = ctk.CTkEntry(box_input, placeholder_text="Ex: x**3 - 5*x + 2")
-        self.direct_entry.pack(pady=5, padx=15, fill="x")
-        
-        btn_replace = ctk.CTkButton(box_input, text="Remplacer le polynôme sélectionné", command=self.remplacer_polynome)
-        btn_replace.pack(pady=(0, 10), padx=20, fill="x")
-
-        # ==========================================
-        # 3. BORNES D'INTÉGRATION ET ÉVALUATION
-        # ==========================================
-        box_params = ctk.CTkFrame(self.sidebar)
-        box_params.pack(fill="x", padx=10, pady=5)
-
-        # Bornes d'intégration
-        ctk.CTkLabel(box_params, text="Bornes d'intégration [a, b] :", font=("Segoe UI", 11, "bold")).pack(pady=5)
-        bounds_frame = ctk.CTkFrame(box_params, fg_color="transparent")
-        bounds_frame.pack(pady=5)
-        
-        ctk.CTkLabel(bounds_frame, text="a =").grid(row=0, column=0, padx=2)
-        self.entry_a = ctk.CTkEntry(bounds_frame, width=60, justify="center")
-        self.entry_a.grid(row=0, column=1, padx=5)
-        self.entry_a.insert(0, "-2")
-
-        ctk.CTkLabel(bounds_frame, text="b =").grid(row=0, column=2, padx=2)
-        self.entry_b = ctk.CTkEntry(bounds_frame, width=60, justify="center")
-        self.entry_b.grid(row=0, column=3, padx=5)
-        self.entry_b.insert(0,  "2")
-
-        # Évaluation en un point x
-        eval_frame = ctk.CTkFrame(box_params, fg_color="transparent")
-        eval_frame.pack(pady=10, fill="x", padx=10)
-        
-        ctk.CTkLabel(eval_frame, text="Évaluer en x =").grid(row=0, column=0, padx=5)
-        self.x_entry = ctk.CTkEntry(eval_frame, width=60, justify="center")
-        self.x_entry.grid(row=0, column=1, padx=5)
-        self.x_entry.insert(0, "2")
-
-        btn_eval = ctk.CTkButton(eval_frame, text="Calculer P(x) & Q(x)", width=140, command=self.evaluer_en_x)
-        btn_eval.grid(row=0, column=2, padx=5)
-
-        # ==========================================
-        # 4. OPTIONS DES OPÉRATIONS
-        # ==========================================
-        ctk.CTkLabel(self.sidebar, text="OPÉRATIONS ÉLÉMENTAIRES", font=("Segoe UI", 11, "bold"), text_color="gray").pack(pady=(10, 2))
-        ops_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        ops_frame.pack(fill="x", padx=10)
-
-        ops = [
-            ("Somme (P + Q)", self.calc_sum), 
-            ("Différence (P - Q)", self.calc_sub), 
-            ("Produit (P × Q)", self.calc_mul), 
-            ("Division (P ÷ Q)", self.calc_div),
-        ]
-        for i, (text, cmd) in enumerate(ops):
-            btn = ctk.CTkButton(ops_frame, text=text, command=cmd, width=170, font=("Segoe UI", 12, "bold"))
-            btn.grid(row=i//2, column=i%2, padx=10, pady=5)
-
-        # Calculs Avancés
-        ctk.CTkLabel(self.sidebar, text="CALCULS AVANCÉS", font=("Segoe UI", 11, "bold"), text_color="gray").pack(pady=(10, 2))
-        
-        ctk.CTkButton(self.sidebar, text="∫ P(x) dx (Intégrale)", fg_color="#9b59b6", hover_color="#8e44ad", command=lambda: self.calc_integral("p")).pack(pady=3, padx=20, fill="x")
-        ctk.CTkButton(self.sidebar, text="∫ Q(x) dx (Intégrale)", fg_color="#8e44ad", hover_color="#713391", command=lambda: self.calc_integral("q")).pack(pady=3, padx=20, fill="x")
-        ctk.CTkButton(self.sidebar, text="Analyse complète de P(x)", fg_color="#16a085", hover_color="#117a65", command=self.analyse_polynomiale).pack(pady=5, padx=20, fill="x")
-
-        # Visualisation Graphique
-        ctk.CTkLabel(self.sidebar, text="VISUALISATION GRAPHIQUE", font=("Segoe UI", 11, "bold"), text_color="gray").pack(pady=(10, 2))
-        
-        # Toutes les fonctions appellent désormais plot_expr() qui gère l'affichage global simultané
-        ctk.CTkButton(self.sidebar, text="Mettre à jour le graphique global", fg_color="#3498db", hover_color="#2980b9", command=self.plot_expr).pack(pady=3, padx=20, fill="x")
-
-        # Section Outils du bas
-        ctk.CTkButton(self.sidebar, text="Réinitialiser Tout", fg_color="#c0392b", hover_color="#a93226", command=self.reset_all).pack(pady=(15, 5), padx=20, fill="x")
-
-    def create_main_view(self):
-        # --- PANNEAU DROIT ---
-        self.main_view = ctk.CTkFrame(self, fg_color="#1a1a1a")
-        self.main_view.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
-
-        # 1. Zone du haut : Statut dynamique
-        status_frame = ctk.CTkFrame(self.main_view, fg_color="#262626")
-        status_frame.pack(fill="x", padx=15, pady=10)
-        status_frame.columnconfigure(0, weight=1)
-        status_frame.columnconfigure(1, weight=1)
-
-        # Affichage P(x)
-        frame_p = ctk.CTkFrame(status_frame, fg_color="#1e272e", border_width=1, border_color="#3498db")
-        frame_p.grid(row=0, column=0, padx=10, pady=10, sticky="nsew")
-        ctk.CTkLabel(frame_p, text="Polynôme Actuel P(x) :", font=("Segoe UI", 11, "bold"), text_color="#3498db").pack(anchor="w", padx=10, pady=2)
-        self.lbl_p = ctk.CTkLabel(frame_p, text=f"P(x) = {self.poly_p_str}", font=("Consolas", 14, "bold"), text_color="white")
-        self.lbl_p.pack(pady=5, padx=10)
-
-        # Affichage Q(x)
-        frame_q = ctk.CTkFrame(status_frame, fg_color="#1e272e", border_width=1, border_color="#e67e22")
-        frame_q.grid(row=0, column=1, padx=10, pady=10, sticky="nsew")
-        ctk.CTkLabel(frame_q, text="Polynôme Actuel Q(x) :", font=("Segoe UI", 11, "bold"), text_color="#e67e22").pack(anchor="w", padx=10, pady=2)
-        self.lbl_q = ctk.CTkLabel(frame_q, text=f"Q(x) = {self.poly_q_str}", font=("Consolas", 14, "bold"), text_color="white")
-        self.lbl_q.pack(pady=5, padx=10)
-
-        # 2. Zone du milieu : Le graphique Matplotlib
-        graph_container = ctk.CTkFrame(self.main_view, fg_color="#1a1a1a")
-        graph_container.pack(fill="both", expand=True, padx=15, pady=5)
-
-        self.fig, self.ax = plt.subplots(figsize=(6, 4), facecolor='#1a1a1a')
-        self.setup_axes()
-        self.canvas = FigureCanvasTkAgg(self.fig, master=graph_container)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True)
-
-        # 3. Zone du bas : Le terminal d'historique
-        logs_frame = ctk.CTkFrame(self.main_view, fg_color="#222222")
-        logs_frame.pack(fill="x", padx=15, pady=(5, 15))
-        
-        ctk.CTkLabel(logs_frame, text=" Historique & Résultats Détaillés ", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=2)
-        self.output = ctk.CTkTextbox(logs_frame, height=150, font=("Consolas", 11), fg_color="#141414")
-        self.output.pack(pady=5, padx=10, fill="x")
-        self.output.insert("end", "[Système] Moteur algébrique prêt. Polynômes initialisés par défaut.\n")
-
-    def setup_axes(self):
-        self.ax.set_facecolor('#1a1a1a')
-        self.ax.grid(True, alpha=0.15, color="white", linestyle="--")
-        for spine in self.ax.spines.values(): 
-            spine.set_color('#555555')
-        self.ax.tick_params(colors='white', labelsize=10)
-        self.ax.axhline(0, color='white', linewidth=0.8, alpha=0.7)
-        self.ax.axvline(0, color='white', linewidth=0.8, alpha=0.7)
-
-    def log_result(self, title, expr, details=""):
-        now = datetime.now().strftime("%H:%M:%S")
-        self.output.insert("end", f"\n{'-'*50}\n[{now}] {title}\n→ {expr}\n")
-        if details: 
-            self.output.insert("end", f"{details}\n")
-        self.output.see("end")
-        self.current_result = expr
-
-    def parse_polynomials(self):
+@app.route("/", methods=["GET", "POST"])
+def index():
+    p_text = request.form.get("p", "3*x**2 + 5*x - 2")
+    q_text = request.form.get("q", "0")
+    result = ""
+    error = ""
+    try:
+        p, q = parse_polynomial(p_text), parse_polynomial(q_text)
+        action = request.form.get("action", "")
+        if request.method == "POST":
+            if action == "add":
+                coeff = parse_polynomial(request.form.get("coeff", "0"))
+                degree = int(request.form.get("degree", "0"))
+                if degree < 0 or degree > 30 or coeff.free_symbols:
+                    raise ValueError("Le coefficient doit être numérique et le degré compris entre 0 et 30.")
+                target = request.form.get("target", "p")
+                if target == "q":
+                    q = sp.expand(q + coeff * X**degree)
+                    q_text = str(q)
+                else:
+                    p = sp.expand(p + coeff * X**degree)
+                    p_text = str(p)
+                result = f"Monôme ajouté : {sp.sstr(coeff * X**degree)}"
+            elif action == "sum":
+                result = f"P(x) + Q(x) = {sp.sstr(sp.expand(p + q))}"
+            elif action == "sub":
+                result = f"P(x) − Q(x) = {sp.sstr(sp.expand(p - q))}"
+            elif action == "mul":
+                result = f"P(x) × Q(x) = {sp.sstr(sp.expand(p * q))}"
+            elif action == "div":
+                if q == 0:
+                    raise ValueError("La division par le polynôme nul est impossible.")
+                quotient, remainder = sp.div(p, q, domain="QQ")
+                result = f"Quotient = {quotient}\nReste = {remainder}"
+            elif action == "evaluate":
+                point = sp.sympify(request.form.get("point", "0"))
+                if point.free_symbols:
+                    raise ValueError("Le point d’évaluation doit être numérique.")
+                result = f"P({point}) = {p.subs(X, point)}\nQ({point}) = {q.subs(X, point)}"
+            elif action in ("integral_p", "integral_q"):
+                expr, name = (p, "P") if action == "integral_p" else (q, "Q")
+                primitive = sp.integrate(expr, X)
+                a, b = sp.sympify(request.form.get("a", "-2")), sp.sympify(request.form.get("b", "2"))
+                if a.free_symbols or b.free_symbols:
+                    raise ValueError("Les bornes d’intégration doivent être numériques.")
+                exact = sp.integrate(expr, (X, a, b))
+                result = f"Primitive de {name} : {primitive} + C\nIntégrale sur [{a}, {b}] : {exact} ≈ {sp.N(exact, 6)}"
+            elif action == "analyse":
+                roots = sp.solve(p, X)
+                critical = sp.solve(sp.diff(p, X), X)
+                result = f"Racines de P : {roots}\nDérivée : {sp.diff(p, X)}\nPoints critiques (abscisses) : {critical}"
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, ValueError) else f"Impossible d’effectuer le calcul : {exc}"
+        p, q = sp.Integer(0), sp.Integer(0)
         try:
-            p = sp.sympify(self.poly_p_str)
-            q = sp.sympify(self.poly_q_str)
-            return p, q
-        except Exception as e:
-            self.output.insert("end", f"\n[!] Erreur d'interprétation des polynômes : {e}\n")
-            return None, None
-
-    # ---- MOTEUR DE MISE À JOUR & EDITION ----
-    def ajouter_monome(self):
+            p = parse_polynomial(p_text)
+        except Exception:
+            p_text = "0"
         try:
-            coeff = float(sp.sympify(self.coeff_entry.get()))
-            degre = int(self.deg_entry.get())
-            sign = "+" if coeff >= 0 else ""
-            monome_str = f"{sign}{coeff}*x**{degre}"
-
-            if self.poly_choice.get() == "P":
-                old_expr = sp.sympify(self.poly_p_str)
-                new_expr = sp.simplify(f"{old_expr} {monome_str}")
-                self.poly_p_str = str(new_expr)
-                self.lbl_p.configure(text=f"P(x) = {self.poly_p_str}")
-                self.log_result("Modification P(x) [Ajout monôme]", new_expr)
-            else:
-                old_expr = sp.sympify(self.poly_q_str)
-                new_expr = sp.simplify(f"{old_expr} {monome_str}")
-                self.poly_q_str = str(new_expr)
-                self.lbl_q.configure(text=f"Q(x) = {self.poly_q_str}")
-                self.log_result("Modification Q(x) [Ajout monôme]", new_expr)
-            self.plot_expr()
-        except Exception as e:
-            self.output.insert("end", f"\n[!] Erreur ajout monôme : {e}\n")
-
-    def remplacer_polynome(self):
-        text = self.direct_entry.get()
-        if not text:
-            return
-        try:
-            verified_expr = sp.sympify(text)
-            if self.poly_choice.get() == "P":
-                self.poly_p_str = str(verified_expr)
-                self.lbl_p.configure(text=f"P(x) = {self.poly_p_str}")
-                self.log_result("Remplacement complet de P(x)", verified_expr)
-            else:
-                self.poly_q_str = str(verified_expr)
-                self.lbl_q.configure(text=f"Q(x) = {self.poly_q_str}")
-                self.log_result("Remplacement complet de Q(x)", verified_expr)
-            self.plot_expr()
-        except Exception as e:
-            self.output.insert("end", f"\n[!] Formule invalide : {e}\n")
-
-    # ---- FONCTIONS MATHÉMATIQUES ----
-    def evaluer_en_x(self):
-        p, q = self.parse_polynomials()
-        if p is None: return
-        try:
-            val_x = float(sp.sympify(self.x_entry.get()))
-            res_p = p.subs(self.x, val_x)
-            res_q = q.subs(self.x, val_x)
-            self.log_result(f"ÉVALUATION au point x = {val_x}", f"P({val_x}) = {float(res_p):.4f}", f"Q({val_x}) = {float(res_q):.4f}")
-        except Exception as e:
-            self.output.insert("end", f"\n[!] Erreur évaluation : {e}\n")
-
-    def calc_sum(self):
-        p, q = self.parse_polynomials()
-        if p is not None: 
-            self.log_result("OPÉRATION : SOMME [P(x) + Q(x)]", sp.simplify(p + q))
-            self.plot_expr()
-
-    def calc_sub(self):
-        p, q = self.parse_polynomials()
-        if p is not None: 
-            self.log_result("OPÉRATION : DIFFÉRENCE [P(x) - Q(x)]", sp.simplify(p - q))
-            self.plot_expr()
-
-    def calc_mul(self):
-        p, q = self.parse_polynomials()
-        if p is not None: 
-            self.log_result("OPÉRATION : PRODUIT [P(x) × Q(x)]", sp.expand(p * q))
-            self.plot_expr()
-
-    def calc_div(self):
-        p, q = self.parse_polynomials()
-        if p is not None:
-            if q == 0:
-                self.output.insert("end", "\n[!] Erreur : Division par zéro impossible.\n")
-                return
-            quot, rest = sp.div(p, q, domain='QQ')
-            self.log_result("OPÉRATION : DIVISION EUCLIDIENNE", f"Quotient = {quot}", f"Reste = {rest}")
-            self.plot_expr()
-
-    def calc_integral(self, target):
-        p, q = self.parse_polynomials()
-        expr, title = None, ""
-
-        if target == "p" and p is not None: expr, title = p, "P(x)"
-        elif target == "q" and q is not None: expr, title = q, "Q(x)"
-
-        if expr is not None:
-            try:
-                indefinite = sp.integrate(expr, self.x)
-                details = f"Primitive F(x) = {sp.expand(indefinite)} + C\nDérivée f'(x) = {sp.diff(expr, self.x)}"
-                
-                try:
-                    a_val = sp.sympify(self.entry_a.get())
-                    b_val = sp.sympify(self.entry_b.get())
-                    definite_val = sp.integrate(expr, (self.x, a_val, b_val))
-                    details += f"\nIntégrale définie sur [{a_val}, {b_val}] :\nValeur exacte = {definite_val}\nValeur approx = {float(definite_val):.4f}"
-                except:
-                    details += "\n(Bornes d'intégration absentes ou invalides : calcul d'aire ignoré)"
-
-                self.log_result(f"ANALYSE INTÉGRALE DE {title}", expr, details)
-                self.current_result = expr
-                self.plot_expr(shade_target=target)  # Colore l'aire de la fonction ciblée
-            except Exception as e:
-                self.output.insert("end", f"\n[!] Échec analyse intégrale : {e}\n")
-
-    def analyse_polynomiale(self):
-        p, _ = self.parse_polynomials()
-        if p is not None:
-            details = []
-            try:
-                racines = sp.solve(p, self.x)
-                details.append(f"Racines trouvées : {racines}")
-            except: 
-                details.append("Racines : Calcul exact impossible algébriquement.")
-            
-            try:
-                dp = sp.diff(p, self.x)
-                pts_critiques = sp.solve(dp, self.x)
-                details.append(f"Points critiques (f'(x)=0) aux abscisses x = {pts_critiques}")
-            except: 
-                pass
-            
-            self.log_result("ANALYSE COMPLÈTE DE P(x)", p, "\n".join(details))
-            self.plot_expr()
-
-    # ---- ENGINE DE VISUALISATION (MATPLOTLIB COMPACT ET SIMULTANÉ) ----
-    def plot_expr(self, shade_target=None):
-        p, q = self.parse_polynomials()
-        if p is None or q is None: 
-            return
-
-        self.ax.clear()
-        self.setup_axes()
-        
-        x_vals = np.linspace(-5, 5, 400) # Échelle synchronisée avec le premier programme
-
-        try:
-            # 1. Tracé de P(x)
-            f_p = sp.lambdify(self.x, p, 'numpy')
-            try:
-                y_p = f_p(x_vals)
-                if isinstance(y_p, (int, float, np.number)): y_p = np.full_like(x_vals, y_p)
-            except:
-                y_p = np.full_like(x_vals, float(p))
-            self.ax.plot(x_vals, y_p, label="P(x)", color="#3498db", linewidth=2)
-
-            # 2. Tracé de Q(x)
-            f_q = sp.lambdify(self.x, q, 'numpy')
-            try:
-                y_q = f_q(x_vals)
-                if isinstance(y_q, (int, float, np.number)): y_q = np.full_like(x_vals, y_q)
-            except:
-                y_q = np.full_like(x_vals, float(q))
-            self.ax.plot(x_vals, y_q, label="Q(x)", color="#e67e22", linewidth=2)
-
-            # 3. Tracé du Dernier Résultat d'opération (si existant)
-            if self.current_result is not None:
-                try:
-                    f_res = sp.lambdify(self.x, self.current_result, 'numpy')
-                    try:
-                        y_res = f_res(x_vals)
-                        if isinstance(y_res, (int, float, np.number)): y_res = np.full_like(x_vals, y_res)
-                    except:
-                        y_res = np.full_like(x_vals, float(self.current_result))
-                    self.ax.plot(x_vals, y_res, label="Résultat", color="#2ecc71", linewidth=3, linestyle="--")
-                except:
-                    pass
-
-            # 4. Remplissage de l'aire géométrique (Intégrale) si demandée
-            if shade_target is not None:
-                try:
-                    a_lim = float(sp.sympify(self.entry_a.get()))
-                    b_lim = float(sp.sympify(self.entry_b.get()))
-                    x_shade = np.linspace(a_lim, b_lim, 200)
-                    
-                    expr_shade = p if shade_target == "p" else q
-                    color_shade = "#3498db" if shade_target == "p" else "#e67e22"
-                    f_shade = sp.lambdify(self.x, expr_shade, 'numpy')
-                    
-                    try:
-                        y_shade = f_shade(x_shade)
-                        if isinstance(y_shade, (int, float, np.number)): y_shade = np.full_like(x_shade, y_shade)
-                    except:
-                        y_shade = np.full_like(x_shade, float(expr_shade))
-                        
-                    self.ax.fill_between(x_shade, y_shade, 0, color=color_shade, alpha=0.25, label=f"Aire [{a_lim}, {b_lim}]")
-                except:
-                    pass
-
-            self.ax.legend(facecolor='#1a1a1a', edgecolor='white', labelcolor='white')
-            self.ax.set_title("Comparaison des Courbes", color="white", fontsize=14)
-            self.canvas.draw()
-        except Exception as e:
-            self.output.insert("end", f"\n[!] Erreur de rendu graphique : {e}\n")
-
-    def reset_all(self):
-        self.poly_p_str = "3*x**2 + 5*x - 2"
-        self.poly_q_str = "0"
-        self.current_result = None
-        self.lbl_p.configure(text=f"P(x) = {self.poly_p_str}")
-        self.lbl_q.configure(text=f"Q(x) = {self.poly_q_str}")
-        self.output.delete("1.0", "end")
-        self.output.insert("end", "[Système] Application réinitialisée avec les paramètres d'usine.\n")
-        self.plot_expr()
+            q = parse_polynomial(q_text)
+        except Exception:
+            q_text = "0"
+    return render_template_string(PAGE, p=p_text, q=q_text, p_display=sp.sstr(p), q_display=sp.sstr(q), result=result, error=error, chart=make_chart(p, q))
 
 
 if __name__ == "__main__":
-    app = PolynomialStudioPremium()
-    app.mainloop()
+    import os
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))

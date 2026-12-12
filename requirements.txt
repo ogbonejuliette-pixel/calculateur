@@ -1,5 +1,0 @@
-Flask
-sympy
-numpy
-plotly
-gunicorn

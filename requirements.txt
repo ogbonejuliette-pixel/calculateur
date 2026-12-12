@@ -1,0 +1,4 @@
+customtkinter
+sympy
+numpy
+matplotlib
